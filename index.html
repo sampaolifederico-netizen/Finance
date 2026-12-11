@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="theme-color" content="#0f5132">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Finanze</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <button id="backBtn" class="icon-btn hidden" aria-label="Indietro">&#8592;</button>
+  <h1 id="title">Finanze</h1>
+  <span id="topAction"></span>
+  <span id="syncDot"></span>
+</header>
+<main id="view"></main>
+<nav id="tabs">
+  <button data-tab="home" class="active"><span class="ti">&#8962;</span>Home</button>
+  <button data-tab="mesi"><span class="ti">&#9776;</span>Mesi</button>
+  <button data-tab="grafici"><span class="ti">&#128200;</span>Grafici</button>
+  <button data-tab="note"><span class="ti">&#9998;</span>Note spese</button>
+  <button data-tab="altro"><span class="ti">&#9881;</span>Backup</button>
+</nav>
+<div id="sheet" class="hidden"><div class="sheet-bg"></div><div class="sheet-body" id="sheetBody"></div></div>
+<div id="toast" class="hidden"></div>
+<script src="lib/chart.umd.min.js"></script>
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/firebase.min.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
