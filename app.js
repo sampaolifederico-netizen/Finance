@@ -16,7 +16,12 @@ function normalize(d) {
   d.updatedAt = +d.updatedAt || 0;
   d.note = Array.isArray(d.note) ? d.note : [];
   d.stipendiStorici = Array.isArray(d.stipendiStorici) ? d.stipendiStorici : [];
-  d.rilevazioni.forEach(r => { r.id = r.id || uid(); r.saldoPrima = num(r.saldoPrima) || 0; r.stipendio = num(r.stipendio); r.extra = num(r.extra); r.rettifica = num(r.rettifica) || 0; r.nota = r.nota || ''; r.extraNota = r.extraNota || ''; });
+  d.rilevazioni.forEach(r => {
+    r.id = r.id || uid(); r.saldoPrima = num(r.saldoPrima) || 0; r.stipendio = num(r.stipendio); r.tredicesima = num(r.tredicesima); r.extra = num(r.extra);
+    r.rettifica = num(r.rettifica) || 0; r.nota = r.nota || ''; r.extraNota = r.extraNota || '';
+    // versioni precedenti: la tredicesima era dentro gli extra
+    if (r.extra && r.tredicesima === null && /tredicesima/i.test(r.extraNota)) { r.tredicesima = r.extra; r.extra = null; r.extraNota = r.extraNota.replace(/tredicesima[^;]*;?/i, '').trim(); }
+  });
   d.note.forEach(n => { n.id = n.id || uid(); n.importo = num(n.importo); n.tipo = n.tipo === 'entrata' ? 'entrata' : 'uscita'; n.voce = n.voce || ''; });
   return d;
 }
@@ -182,62 +187,70 @@ function invalidate() { CACHE = null; }
 function calc() {
   if (CACHE) return CACHE;
   const cmpR = (a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : ((a.stipendio === null ? 0 : 1) - (b.stipendio === null ? 0 : 1));
-  // Tutte le rilevazioni (libere e del giorno di stipendio), con saldo dopo
-  const ALL = [...DB.rilevazioni].sort(cmpR).map(r => ({ r, data: r.data, isSal: r.stipendio !== null, saldo: r.saldoPrima,
-    dopo: r.saldoPrima + (r.stipendio || 0) + (r.extra || 0) + (r.stipendio !== null ? (r.rettifica || 0) : 0) }));
-  const R = ALL.filter(x => x.isSal).map(x => x.r);
+  // Tutte le rilevazioni, con entrate e saldo dopo
+  const ALL = [...DB.rilevazioni].sort(cmpR).map(r => {
+    const inc = incOf(r);
+    return { r, data: r.data, isSal: r.stipendio !== null, inc, saldo: r.saldoPrima, dopo: r.saldoPrima + inc + (inc ? (r.rettifica || 0) : 0) };
+  });
   const notes = [...DB.note].sort((a, b) => a.data < b.data ? -1 : 1);
   const P = [];
-  R.forEach((r, i) => {
-    const prev = P[i - 1];
-    const entrate = (r.stipendio || 0) + (r.extra || 0);
-    const dopo = r.saldoPrima + entrate + (r.rettifica || 0);
+  let prevS = null, buf = [];
+  ALL.forEach(x => {
+    if (!x.isSal) { buf.push(x); return; }
+    const r = x.r, prev = P[P.length - 1] || null;
+    const mid = buf; buf = [];
+    const all = mid.concat([x]);
+    const sum = f => all.reduce((a, y) => a + (f(y.r) || 0), 0);
+    const midInc = mid.reduce((a, y) => a + y.inc + (y.inc ? (y.r.rettifica || 0) : 0), 0);
     const p = pd(r.data);
     const per = {
-      r, i, y: p.y, m: p.m, label: MESI[p.m - 1] + ' ' + p.y, short: MESI3[p.m - 1] + ' ' + String(p.y).slice(2),
+      r, i: P.length, y: p.y, m: p.m, label: MESI[p.m - 1] + ' ' + p.y, short: MESI3[p.m - 1] + ' ' + String(p.y).slice(2),
       dal: prev ? prev.r.data : null, al: r.data,
-      saldoPrima: r.saldoPrima, saldoDopo: dopo, stipendio: r.stipendio, extra: r.extra, entrate,
+      saldoPrima: r.saldoPrima, saldoDopo: x.dopo,
+      stipendio: r.stipendio, tredicesima: sum(z => z.tredicesima) || null, extra: sum(z => z.extra) || null,
+      extraNote: all.filter(y => y.r.extra && y.r.extraNota).map(y => y.r.extraNota),
+      entrate: all.reduce((a, y) => a + y.inc, 0),
       pending: false,
-      spese: prev ? prev.saldoDopo - r.saldoPrima : null,
-      bilancio: prev ? dopo - prev.saldoDopo : null,
+      spese: prev ? prev.saldoDopo + midInc - r.saldoPrima : null,
+      bilancio: prev ? x.dopo - prev.saldoDopo : null,
       notes: notes.filter(n => (prev ? n.data > prev.r.data : true) && n.data <= r.data),
-      libere: ALL.filter(x => !x.isSal && (prev ? x.data > prev.r.data : true) && x.data <= r.data),
+      libere: mid,
     };
-    per.hasDot = per.notes.length > 0 || per.libere.some(x => x.r.nota);
+    per.hasDot = per.notes.length > 0 || per.libere.some(y => y.r.nota);
     P.push(per);
   });
   const last = P[P.length - 1];
   const openNotes = last ? notes.filter(n => n.data > last.r.data) : notes;
-  const openRil = ALL.filter(x => !x.isSal && (!last || x.data > last.r.data));
+  const openRil = buf;
   const latest = ALL[ALL.length - 1] || null;
 
   // Stipendi per mese di competenza (stipendio accreditato a inizio mese = mese precedente)
-  const sal = {}; // key 'y-m' (m 1..12, 13 = extra annuo)
+  // chiavi: 'y-m' (m 1..12), 'y-13' = tredicesima, 'y-14' = altre entrate extra (anno di accredito)
+  const sal = {};
   DB.stipendiStorici.forEach(s => { const k = s.anno + '-' + s.mese; sal[k] = (sal[k] || 0) + (s.importo || 0); });
-  const salFromRil = new Set();
-  P.forEach(p => {
-    if (p.stipendio !== null) {
-      let cy = p.y, cm = p.m - 1; if (cm === 0) { cm = 12; cy--; }
-      const k = cy + '-' + cm; sal[k] = p.stipendio; salFromRil.add(k);
-    }
-    if (p.extra) { const k = p.y + '-13'; sal[k] = (sal[k] || 0) + p.extra; }
+  ALL.forEach(x => {
+    const p = pd(x.data), r = x.r;
+    if (r.stipendio !== null) { let cy = p.y, cm = p.m - 1; if (cm === 0) { cm = 12; cy--; } sal[cy + '-' + cm] = r.stipendio; }
+    if (r.tredicesima) { const k = p.y + '-13'; sal[k] = (sal[k] || 0) + r.tredicesima; }
+    if (r.extra) { const k = p.y + '-14'; sal[k] = (sal[k] || 0) + r.extra; }
   });
   const salYears = [...new Set(Object.keys(sal).map(k => +k.split('-')[0]))].sort();
   const salSeries = [];
   salYears.forEach(y => { for (let m = 1; m <= 12; m++) { const v = sal[y + '-' + m]; if (v !== undefined) salSeries.push({ y, m, v }); } });
 
-  // Riepilogo per anno (anno della rilevazione)
+  // Riepilogo per anno (anno della rilevazione di stipendio)
   const years = {};
   P.forEach(p => {
-    const Y = years[p.y] || (years[p.y] = { y: p.y, entrate: 0, stipendi: 0, extra: 0, spese: 0, bilancio: 0, saldoFine: null, n: 0 });
-    Y.entrate += p.entrate; Y.stipendi += p.stipendio || 0; Y.extra += p.extra || 0;
-    if (p.spese !== null && !p.pending) Y.spese += p.spese;
-    if (p.bilancio !== null && !p.pending) Y.bilancio += p.bilancio;
+    const Y = years[p.y] || (years[p.y] = { y: p.y, entrate: 0, stipendi: 0, tredicesima: 0, extra: 0, spese: 0, bilancio: 0, saldoFine: null, n: 0 });
+    Y.entrate += p.entrate; Y.stipendi += p.stipendio || 0; Y.tredicesima += p.tredicesima || 0; Y.extra += p.extra || 0;
+    if (p.spese !== null) Y.spese += p.spese;
+    if (p.bilancio !== null) Y.bilancio += p.bilancio;
     Y.saldoFine = p.saldoDopo; Y.n++;
   });
   CACHE = { P, last, openNotes, openRil, latest, ALL, sal, salYears, salSeries, years };
   return CACHE;
 }
+function incOf(r) { return (r.stipendio || 0) + (r.tredicesima || 0) + (r.extra || 0); }
 function prevPeriod(p) { return calc().P[p.i - 1] || null; }
 function sameMonthLastYear(p) { return calc().P.find(q => q.y === p.y - 1 && q.m === p.m) || null; }
 function salaryComp(p) { let cy = p.y, cm = p.m - 1; if (cm === 0) { cm = 12; cy--; } return { cy, cm }; }
@@ -387,7 +400,7 @@ TABS.mesi = {
       h += `<div class="list"><div class="yh">${y} · risparmio <span class="${cls(Y.bilancio)}">${sgn(Y.bilancio)}</span></div>`;
       byY[y].forEach(p => {
         h += `<div class="item" onclick="openPeriod('${p.r.id}')"><div class="main"><div class="t">${MESI[p.m - 1]}${p.hasDot ? '<span class="dot"></span>' : ''}</div>
-        <div class="s">${p.pending ? '<span class="badge">stipendio da inserire</span> ' : 'Stip. ' + eur(p.stipendio) + (p.extra ? ' + ' + eur(p.extra) : '') + ' · '}spese ${eur(p.spese)}</div></div>
+        <div class="s">${p.pending ? '<span class="badge">stipendio da inserire</span> ' : 'Stip. ' + eur(p.stipendio) + (p.tredicesima ? ' + 13ª ' + eur(p.tredicesima) : '') + (p.extra ? ' + extra ' + eur(p.extra) : '') + ' · '}spese ${eur(p.spese)}</div></div>
         <div class="r"><div class="big ${cls(p.bilancio)}">${p.bilancio === null ? '–' : sgn(p.bilancio)}</div><div class="muted">${eur(p.saldoDopo)}</div></div></div>`;
       });
       h += `</div>`;
@@ -420,11 +433,11 @@ function renderPeriod(id) {
     <div><div class="l">Saldo prima dello stipendio</div><div class="v">${eur(p.saldoPrima)}</div></div>
     <div><div class="l">Saldo dopo</div><div class="v">${eur(p.saldoDopo)}</div></div>
     <div><div class="l">Stipendio</div><div class="v">${eur(p.stipendio)}</div>${prev ? cmp(p.stipendio, prev.stipendio) : ''}</div>
-    <div><div class="l">Extra</div><div class="v">${p.extra ? eur(p.extra) : '–'}</div></div>
+    <div><div class="l">Tredicesima / extra</div><div class="v">${p.tredicesima || p.extra ? [p.tredicesima ? eur(p.tredicesima) + ' <span class="muted">13ª</span>' : '', p.extra ? eur(p.extra) + ' <span class="muted">extra</span>' : ''].filter(Boolean).join('<br>') : '–'}</div></div>
     <div><div class="l">Spese del periodo</div><div class="v">${eur(p.spese)}</div>${prev ? cmp(p.spese, prev.spese, true) : ''}</div>
     <div><div class="l">Entrate totali</div><div class="v">${eur(p.entrate)}</div></div>
   </div>
-  ${p.r.extraNota ? `<div class="notebox" style="border-color:var(--s1)">Extra: ${esc(p.r.extraNota)}</div>` : ''}
+  ${p.extraNote.length ? `<div class="notebox" style="border-color:var(--s1)">Entrate extra: ${esc(p.extraNote.join('; '))}</div>` : ''}
   ${p.r.rettifica ? `<div class="muted" style="margin-top:8px">Altri movimenti il giorno dello stipendio: ${sgn(p.r.rettifica)}</div>` : ''}
   ${p.r.nota ? `<div class="notebox">${esc(p.r.nota)}</div>` : ''}
   </div>`;
@@ -461,7 +474,7 @@ function openOpen() {
 }
 function rilList(rs, base) {
   if (!rs.length) return `<div class="muted">Nessuna.</div>`;
-  return rs.map(x => `<div class="item" style="padding:10px 0" onclick="editRil('${x.r.id}')"><div class="main"><div class="t" style="font-weight:500">${dLong(x.data)}</div><div class="s" style="white-space:normal">${esc(x.r.nota) || 'rilevazione libera'}</div></div>
+  return rs.map(x => `<div class="item" style="padding:10px 0" onclick="editRil('${x.r.id}')"><div class="main"><div class="t" style="font-weight:500">${dLong(x.data)}</div><div class="s" style="white-space:normal">${x.inc ? 'entrata ' + eur(x.inc) + (x.r.nota ? ' · ' : '') : ''}${esc(x.r.nota) || (x.inc ? '' : 'rilevazione libera')}</div></div>
     <div class="r"><div class="big">${eur(x.dopo)}</div>${base !== null ? `<div class="muted ${cls(x.dopo - base)}">${sgn(x.dopo - base)} dallo stipendio</div>` : ''}</div></div>`).join('');
 }
 function notesList(ns) {
@@ -503,13 +516,14 @@ TABS.grafici = {
     } else {
       const { sal } = calc();
       h += `<div class="card"><h2>Andamento dello stipendio <span class="sub">per mese di competenza</span></h2><div class="chart-box tall"><canvas id="cSal"></canvas></div></div>`;
+      h += `<div class="card"><h2>Tredicesima per anno</h2><div class="chart-box" style="height:200px"><canvas id="cTred"></canvas></div></div>`;
       h += `<div class="card"><h2>Anno su anno</h2><div class="chart-box tall"><canvas id="cSalY"></canvas></div></div>`;
       const ys = salYears;
       h += `<div class="card"><h2>Tabella stipendi</h2><div class="scroll-x"><table class="t"><tr><th>Mese</th>${ys.map(y => `<th>${y}</th>`).join('')}</tr>
-        ${MESI3.concat(['extra']).map((ml, i) => `<tr><td>${ml}</td>${ys.map((y, j) => { const v = sal[y + '-' + (i + 1)]; const pv = j > 0 ? sal[ys[j - 1] + '-' + (i + 1)] : undefined; return `<td>${v === undefined ? '–' : eur(v)}${v !== undefined && pv !== undefined ? `<div class="${cls(v - pv)}" style="font-size:11px">${sgn(v - pv)}</div>` : ''}</td>`; }).join('')}</tr>`).join('')}
+        ${MESI3.concat(['tredicesima', 'altre entrate']).map((ml, i) => `<tr><td>${ml}</td>${ys.map((y, j) => { const v = sal[y + '-' + (i + 1)]; const pv = j > 0 ? sal[ys[j - 1] + '-' + (i + 1)] : undefined; return `<td>${v === undefined ? '–' : eur(v)}${v !== undefined && pv !== undefined ? `<div class="${cls(v - pv)}" style="font-size:11px">${sgn(v - pv)}</div>` : ''}</td>`; }).join('')}</tr>`).join('')}
         <tr><th>Media</th>${ys.map(y => { const v = []; for (let m = 1; m <= 12; m++) if (sal[y + '-' + m] !== undefined) v.push(sal[y + '-' + m]); return `<th>${v.length ? eur(v.reduce((a, b) => a + b, 0) / v.length) : '–'}</th>`; }).join('')}</tr>
         <tr><th>Totale</th>${ys.map(y => { let t = 0; for (let m = 1; m <= 13; m++) t += sal[y + '-' + m] || 0; return `<th>${eur(t)}</th>`; }).join('')}</tr>
-        </table></div><div class="muted" style="margin-top:6px">Lo stipendio accreditato a inizio mese è quello del mese prima. Extra = tredicesima, 730, rimborsi.</div></div>`;
+        </table></div><div class="muted" style="margin-top:6px">Lo stipendio accreditato a inizio mese è quello del mese prima. Il totale comprende stipendi e tredicesima; le altre entrate (730, rimborsi, welfare) sono a parte.</div></div>`;
     }
     return h;
   },
@@ -532,6 +546,9 @@ TABS.grafici = {
       ] }, options: baseOpts({ onClick: (e, els) => { if (els.length) openPeriod(S[els[0].index].r.id); }, scales: { x: { ticks: { maxTicksLimit: 12 } } }, plugins: { legend: { display: true, position: 'bottom' } } }) });
     } else {
       mkChart('cSal', { type: 'line', data: { labels: salSeries.map(s => MESI3[s.m - 1] + ' ' + String(s.y).slice(2)), datasets: [lineDs('Stipendio', salSeries.map(s => s.v), css('--s1'), { pointRadius: 2 })] }, options: baseOpts() });
+      const ty = salYears.filter(y => sal[y + '-13'] !== undefined);
+      mkChart('cTred', { type: 'bar', data: { labels: ty.map(String), datasets: [{ label: 'Tredicesima', data: ty.map(y => sal[y + '-13']), backgroundColor: css('--s1'), borderRadius: 4, maxBarThickness: 48 }] },
+        options: baseOpts({ scales: { x: { ticks: { maxTicksLimit: 12 } } }, plugins: { tooltip: { callbacks: { afterLabel: c => c.dataIndex > 0 ? sgn(c.parsed.y - sal[ty[c.dataIndex - 1] + '-13']) + ' sull\'anno prima' : '' } } } }) });
       const pal = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
       const palD = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef', '#eb6263'];
       const dark = matchMedia('(prefers-color-scheme: dark)').matches;
@@ -599,13 +616,13 @@ function exportJson() { doExport('finanze-backup-' + stamp() + '.json', 'applica
 function exportXlsx() {
   const { P } = calc();
   const wb = XLSX.utils.book_new();
-  const r1 = P.map(p => ({ 'Mese': p.label, 'Data rilevazione': p.al, 'Saldo prima stipendio': p.saldoPrima, 'Stipendio': p.stipendio, 'Extra': p.extra, 'Nota extra': p.r.extraNota, 'Altri movimenti giorno stipendio': p.r.rettifica || null, 'Saldo dopo': p.saldoDopo, 'Spese periodo': p.spese, 'Bilancio': p.bilancio, 'Nota': p.r.nota, 'Note spese nel periodo': p.notes.map(n => n.voce + (n.importo ? ' (' + n.importo + ' €)' : '')).join('; ') }));
+  const r1 = P.map(p => ({ 'Mese': p.label, 'Data rilevazione': p.al, 'Saldo prima stipendio': p.saldoPrima, 'Stipendio': p.stipendio, 'Tredicesima': p.tredicesima, 'Altre entrate': p.extra, 'Nota entrate': p.extraNote.join('; '), 'Altri movimenti giorno stipendio': p.r.rettifica || null, 'Saldo dopo': p.saldoDopo, 'Spese periodo': p.spese, 'Bilancio': p.bilancio, 'Nota': p.r.nota, 'Note spese nel periodo': p.notes.map(n => n.voce + (n.importo ? ' (' + n.importo + ' €)' : '')).join('; ') }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(r1), 'Mesi');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(DB.note.slice().sort((a, b) => a.data < b.data ? -1 : 1).map(n => ({ 'Data': n.data, 'Tipo': n.tipo, 'Importo': n.importo, 'Voce': n.voce }))), 'Note spese');
   const { years } = calc();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(Object.values(years).map(Y => ({ 'Anno': Y.y, 'Entrate': Y.entrate, 'di cui stipendi': Y.stipendi, 'di cui extra': Y.extra, 'Spese': Y.spese, 'Risparmio': Y.bilancio, 'Saldo fine anno': Y.saldoFine }))), 'Anni');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(Object.values(years).map(Y => ({ 'Anno': Y.y, 'Entrate': Y.entrate, 'di cui stipendi': Y.stipendi, 'di cui tredicesima': Y.tredicesima, 'di cui altre entrate': Y.extra, 'Spese': Y.spese, 'Risparmio': Y.bilancio, 'Saldo fine anno': Y.saldoFine }))), 'Anni');
   const { sal, salYears } = calc();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Mese', ...salYears]].concat(MESI.concat(['Extra']).map((m, i) => [m, ...salYears.map(y => sal[y + '-' + (i + 1)] ?? null)]))), 'Stipendi');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Mese', ...salYears]].concat(MESI.concat(['Tredicesima', 'Altre entrate']).map((m, i) => [m, ...salYears.map(y => sal[y + '-' + (i + 1)] ?? null)]))), 'Stipendi');
   const b64 = XLSX.write(wb, { bookType: 'xlsx', type: 'base64' });
   doExport('finanze-' + stamp() + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', b64);
 }
@@ -630,31 +647,56 @@ document.querySelector('.sheet-bg').addEventListener('click', closeSheet);
 function val(id) { return num(document.getElementById(id).value); }
 function fmtIn(v) { return v === null || v === undefined ? '' : String(v); }
 
-let rilMode = 'stip';
+let rilMode = 'stip', TOUCH = {};
+const TIPI = [['stipendio', 'Stipendio'], ['tredicesima', 'Tredicesima'], ['extra', 'Entrata extra']];
+function entrLine(tipo, imp, nota) {
+  return `<div class="eline"><select class="eTipo" onchange="lineTipo(this)">${TIPI.map(([k, l]) => `<option value="${k}" ${k === tipo ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <input class="eImp" inputmode="decimal" placeholder="Importo €" value="${fmtIn(imp)}" oninput="updRilCalc()">
+    <button class="icon-btn edel" onclick="this.parentNode.remove();updRilCalc()" aria-label="Togli">×</button>
+    <input class="eNota ${tipo === 'extra' ? '' : 'hidden'}" placeholder="Descrizione (es. rimborso 730)" value="${esc(nota || '')}"></div>`;
+}
+function lineTipo(sel) { sel.parentNode.querySelector('.eNota').classList.toggle('hidden', sel.value !== 'extra'); updRilCalc(); }
+function addLine(tipo) {
+  const used = [...document.querySelectorAll('.eTipo')].map(x => x.value);
+  const t = tipo || (TIPI.map(x => x[0]).find(k => !used.includes(k)) || 'extra');
+  document.getElementById('eLines').insertAdjacentHTML('beforeend', entrLine(t, null, ''));
+}
+function readLines() {
+  return [...document.querySelectorAll('.eline')].map(l => ({ tipo: l.querySelector('.eTipo').value, imp: num(l.querySelector('.eImp').value), nota: l.querySelector('.eNota').value.trim() })).filter(l => l.imp !== null);
+}
 function editRil(id, mode) {
   const r = id ? DB.rilevazioni.find(x => x.id === id) : null;
   const isNew = !r;
-  if (r) rilMode = r.stipendio !== null ? 'stip' : 'libera';
+  const hasInc = r && incOf(r) > 0;
+  if (r) rilMode = hasInc ? 'stip' : 'libera';
   else if (mode) rilMode = mode;
   else { const t = today(), d = +t.slice(8, 10); const salThisMonth = DB.rilevazioni.some(x => x.stipendio !== null && x.data.slice(0, 7) === t.slice(0, 7)); rilMode = (!salThisMonth && d >= 4 && d <= 16) ? 'stip' : 'libera'; }
-  const dopoIn = r && r.stipendio !== null && r.rettifica ? r.saldoPrima + (r.stipendio || 0) + (r.extra || 0) + r.rettifica : null;
+  let lines = '';
+  if (hasInc) {
+    if (r.stipendio !== null) lines += entrLine('stipendio', r.stipendio);
+    if (r.tredicesima) lines += entrLine('tredicesima', r.tredicesima);
+    if (r.extra) lines += entrLine('extra', r.extra, r.extraNota);
+  } else lines = entrLine('stipendio', null);
+  const dopo = r ? r.saldoPrima + incOf(r) + (hasInc ? (r.rettifica || 0) : 0) : null;
+  TOUCH = { prima: !!r, dopo: !!(r && hasInc && r.rettifica) };
   openSheet(`<h3>${isNew ? 'Nuova rilevazione' : 'Modifica rilevazione'}</h3>
-    <div class="seg"><button id="mL" onclick="setRilMode('libera')">Rilevazione libera</button><button id="mS" onclick="setRilMode('stip')">Con stipendio</button></div>
+    <div class="seg"><button id="mL" onclick="setRilMode('libera')">Rilevazione libera</button><button id="mS" onclick="setRilMode('stip')">Con entrata</button></div>
     <label class="f">Data<input type="date" id="fData" value="${r ? r.data : today()}"></label>
     <label class="f"><span id="lSaldo">Saldo sul conto (€)</span><input id="fSaldo" inputmode="decimal" value="${fmtIn(r && r.saldoPrima)}" placeholder="es. 9990"></label>
     <div id="stipFields">
-      <label class="f">Stipendio netto (€)<input id="fStip" inputmode="decimal" value="${fmtIn(r && r.stipendio)}"></label>
-      <label class="f">Saldo dopo lo stipendio (€) <span class="muted">· facoltativo, se vuoi registrarlo</span><input id="fDopo" inputmode="decimal" value="${fmtIn(dopoIn)}"></label>
-      <details ${r && r.extra ? 'open' : ''}><summary>Extra (tredicesima, 730, rimborsi)</summary>
-        <label class="f">Extra (€)<input id="fExtra" inputmode="decimal" value="${fmtIn(r && r.extra)}"></label>
-        <label class="f">Descrizione extra<input id="fExtraNota" value="${esc(r ? r.extraNota : '')}" placeholder="es. Tredicesima"></label>
-      </details>
+      <div class="f-l">Entrate</div>
+      <div id="eLines">${lines}</div>
+      <button class="btn sec" style="padding:8px 12px;font-size:14px;margin-bottom:12px" onclick="addLine()">+ Aggiungi un'altra entrata</button>
+      <label class="f">Saldo dopo l'entrata (€)<input id="fDopo" inputmode="decimal" value="${fmtIn(hasInc ? dopo : null)}"></label>
+      <div class="muted" style="margin:-6px 0 12px">Scrivi il saldo prima <i>o</i> quello dopo: l'altro si calcola con l'importo.</div>
     </div>
     <label class="f">Nota (facoltativa)<textarea id="fNota" placeholder="es. comprato il divano">${esc(r ? r.nota : '')}</textarea></label>
     <div class="calc" id="fCalc"></div>
     <div class="row-btns">${isNew ? '' : `<button class="btn danger" onclick="delRil('${id}')">Elimina</button>`}<button class="btn sec" onclick="closeSheet()">Annulla</button><button class="btn" onclick="saveRil(${id ? `'${id}'` : 'null'})">Salva</button></div>`);
   window._rilId = id || null;
-  ['fData', 'fSaldo', 'fStip', 'fExtra', 'fDopo'].forEach(i => document.getElementById(i).addEventListener('input', updRilCalc));
+  document.getElementById('fData').addEventListener('input', updRilCalc);
+  document.getElementById('fSaldo').addEventListener('input', e => { TOUCH.prima = e.target.value.trim() !== ''; if (!TOUCH.prima && !TOUCH.dopo) document.getElementById('fDopo').value = ''; updRilCalc(); });
+  document.getElementById('fDopo').addEventListener('input', e => { TOUCH.dopo = e.target.value.trim() !== ''; if (!TOUCH.prima && !TOUCH.dopo) document.getElementById('fSaldo').value = ''; updRilCalc(); });
   setRilMode(rilMode);
 }
 function setRilMode(m) {
@@ -662,36 +704,50 @@ function setRilMode(m) {
   document.getElementById('mL').classList.toggle('on', m === 'libera');
   document.getElementById('mS').classList.toggle('on', m === 'stip');
   document.getElementById('stipFields').classList.toggle('hidden', m !== 'stip');
-  document.getElementById('lSaldo').textContent = m === 'stip' ? 'Saldo sul conto prima dello stipendio (€)' : 'Saldo sul conto (€)';
+  document.getElementById('lSaldo').textContent = m === 'stip' ? "Saldo prima dell'entrata (€)" : 'Saldo sul conto (€)';
   updRilCalc();
 }
-function dopoOf(x) { return x.saldoPrima + (x.stipendio || 0) + (x.extra || 0) + (x.rettifica || 0); }
+function dopoOf(x) { const inc = incOf(x); return x.saldoPrima + inc + (inc ? (x.rettifica || 0) : 0); }
+// Calcola il saldo mancante (prima o dopo) dall'importo delle entrate
+function autoFill() {
+  const tot = readLines().reduce((a, l) => a + l.imp, 0);
+  const fp = document.getElementById('fSaldo'), fd = document.getElementById('fDopo');
+  fp.classList.toggle('auto', !TOUCH.prima && TOUCH.dopo); fd.classList.toggle('auto', TOUCH.prima && !TOUCH.dopo);
+  if (TOUCH.prima && !TOUCH.dopo) { const v = num(fp.value); fd.value = v === null ? '' : String(Math.round((v + tot) * 100) / 100); }
+  else if (TOUCH.dopo && !TOUCH.prima) { const v = num(fd.value); fp.value = v === null ? '' : String(Math.round((v - tot) * 100) / 100); }
+  return tot;
+}
 function updRilCalc() {
   const el = document.getElementById('fCalc'); if (!el) return;
-  const id = window._rilId;
-  const sp = val('fSaldo'), data = document.getElementById('fData').value;
+  const id = window._rilId, data = document.getElementById('fData').value;
+  const tot = rilMode === 'stip' ? autoFill() : 0;
+  const sp = val('fSaldo');
   if (sp === null) { el.innerHTML = 'Inserisci il saldo per vedere il calcolo.'; return; }
   const prev = [...DB.rilevazioni].filter(x => x.stipendio !== null && x.id !== id && x.data < data).sort((a, b) => a.data < b.data ? -1 : 1).pop();
   if (rilMode === 'libera') {
     el.innerHTML = prev ? `Dall'ultimo stipendio (${dShort(prev.data)}, saldo dopo ${eur(dopoOf(prev))}): <b class="${cls(sp - dopoOf(prev))}">${sgn(sp - dopoOf(prev))}</b>` : 'Rilevazione libera: entra nel grafico del conto.';
     return;
   }
-  const st = val('fStip') || 0, ex = val('fExtra') || 0, dIn = val('fDopo');
-  const dopo = dIn !== null ? dIn : sp + st + ex;
-  let s = `Saldo dopo lo stipendio: <b>${eur(dopo)}</b>`;
-  if (dIn !== null && Math.round(dIn - sp - st - ex) !== 0) s += `<br><span class="muted">Differenza rispetto a saldo prima + stipendio: ${sgn(dIn - sp - st - ex)} (altri movimenti dello stesso giorno)</span>`;
-  if (prev) { const pdp = dopoOf(prev); s += `<br>Spese dal ${dShort(prev.data)}: <b>${eur(pdp - sp)}</b><br>Bilancio da stipendio a stipendio: <b class="${cls(dopo - pdp)}">${sgn(dopo - pdp)}</b>`; }
+  const dIn = val('fDopo');
+  const dopo = dIn !== null ? dIn : sp + tot;
+  let s = `Entrate: <b>${eur(tot)}</b> · saldo dopo: <b>${eur(dopo)}</b>`;
+  if (TOUCH.prima && TOUCH.dopo && Math.round(dopo - sp - tot) !== 0) s += `<br><span class="muted">Prima + entrate e saldo dopo differiscono di ${sgn(dopo - sp - tot)}: li registro come altri movimenti del giorno.</span>`;
+  const hasStip = readLines().some(l => l.tipo === 'stipendio');
+  if (prev && hasStip) { const pdp = dopoOf(prev); s += `<br>Spese dal ${dShort(prev.data)}: <b>${eur(pdp - sp)}</b><br>Bilancio da stipendio a stipendio: <b class="${cls(dopo - pdp)}">${sgn(dopo - pdp)}</b>`; }
+  else if (prev) s += `<br>Dall'ultimo stipendio (${dShort(prev.data)}): <b class="${cls(dopo - dopoOf(prev))}">${sgn(dopo - dopoOf(prev))}</b>`;
   el.innerHTML = s;
 }
 function saveRil(id) {
   const data = document.getElementById('fData').value, sp = val('fSaldo');
   if (!data) return toast('Inserisci la data');
-  if (sp === null) return toast('Inserisci il saldo del conto');
-  const o = { data, saldoPrima: sp, nota: document.getElementById('fNota').value.trim(), stipendio: null, extra: null, extraNota: '', rettifica: 0 };
+  if (sp === null) return toast(rilMode === 'stip' ? 'Inserisci il saldo prima o quello dopo' : 'Inserisci il saldo del conto');
+  const o = { data, saldoPrima: sp, nota: document.getElementById('fNota').value.trim(), stipendio: null, tredicesima: null, extra: null, extraNota: '', rettifica: 0 };
   if (rilMode === 'stip') {
-    const st = val('fStip'); if (st === null) return toast('Inserisci lo stipendio, oppure scegli "Rilevazione libera"');
-    const ex = val('fExtra'), dIn = val('fDopo');
-    Object.assign(o, { stipendio: st, extra: ex, extraNota: document.getElementById('fExtraNota').value.trim(), rettifica: dIn !== null ? Math.round((dIn - sp - st - (ex || 0)) * 100) / 100 : 0 });
+    const L = readLines(); if (!L.length) return toast("Inserisci l'importo dell'entrata, oppure scegli \"Rilevazione libera\"");
+    const sum = t => { const v = L.filter(l => l.tipo === t); return v.length ? v.reduce((a, l) => a + l.imp, 0) : null; };
+    Object.assign(o, { stipendio: sum('stipendio'), tredicesima: sum('tredicesima'), extra: sum('extra'), extraNota: L.filter(l => l.tipo === 'extra' && l.nota).map(l => l.nota).join('; ') });
+    const dIn = val('fDopo'), tot = incOf(o);
+    o.rettifica = (TOUCH.prima && TOUCH.dopo && dIn !== null) ? Math.round((dIn - sp - tot) * 100) / 100 : 0;
   }
   if (id) Object.assign(DB.rilevazioni.find(x => x.id === id), o);
   else DB.rilevazioni.push(Object.assign({ id: uid() }, o));

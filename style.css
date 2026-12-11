@@ -157,3 +157,10 @@ body.gated { padding-bottom: 0; }
   .sheet-body { left: 50%; right: auto; bottom: auto; top: 50%; transform: translate(-50%, -50%); width: 520px; border-radius: 18px; max-height: 90vh; }
   .wide-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 }
+
+.f-l { font-size: 13px; color: var(--text2); margin-bottom: 4px; }
+.eline { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin-bottom: 8px; align-items: center; }
+.eline select, .eline input { font-size: 16px; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-family: inherit; width: 100%; }
+.eline .eNota { grid-column: 1 / -1; }
+.eline .edel { color: var(--text2); font-size: 22px; }
+input.auto { background: transparent !important; border-style: dashed !important; color: var(--text2) !important; }

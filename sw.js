@@ -1,5 +1,5 @@
 // Cache dell'app per l'uso offline. I dati non passano da qui (vanno a Firebase).
-const CACHE = 'finanze-v1';
+const CACHE = 'finanze-v2';
 const FILES = ['./', 'index.html', 'app.js', 'style.css', 'config.js', 'manifest.json', 'icon-192.png', 'icon-512.png',
   'lib/chart.umd.min.js', 'lib/xlsx.full.min.js', 'lib/firebase.min.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
